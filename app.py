@@ -30,6 +30,7 @@ def init_db():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS appointments (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token_no INTEGER,
                 child_name TEXT NOT NULL,
                 age TEXT,
                 parent_name TEXT,
@@ -39,7 +40,45 @@ def init_db():
                 status TEXT DEFAULT 'Pending'
             )
         """)
+
+        # Migrate existing DB seamlessly if token_no column doesn't exist yet
+        cols = [row["name"] for row in conn.execute("PRAGMA table_info(appointments)").fetchall()]
+        if "token_no" not in cols:
+            conn.execute("ALTER TABLE appointments ADD COLUMN token_no INTEGER")
+
+        # Backfill any rows where token_no is NULL, numbered 1..N per date
+        missing = conn.execute("""
+            SELECT id, appointment_date FROM appointments
+            WHERE token_no IS NULL
+            ORDER BY appointment_date ASC, id ASC
+        """).fetchall()
+
+        if missing:
+            date_counters = {}
+            for row in missing:
+                d = row["appointment_date"] or str(date.today())
+                if d not in date_counters:
+                    existing_max = conn.execute(
+                        "SELECT COALESCE(MAX(token_no), 0) FROM appointments WHERE appointment_date = ?",
+                        (d,)
+                    ).fetchone()[0]
+                    date_counters[d] = existing_max
+                date_counters[d] += 1
+                conn.execute(
+                    "UPDATE appointments SET token_no = ? WHERE id = ?",
+                    (date_counters[d], row["id"])
+                )
+
         conn.commit()
+
+
+def get_next_token_for_date(conn, appt_date_str):
+    """Returns 1 if no records exist for that date; otherwise MAX(token_no) + 1 for that date."""
+    max_token = conn.execute(
+        "SELECT COALESCE(MAX(token_no), 0) FROM appointments WHERE appointment_date = ?",
+        (appt_date_str,)
+    ).fetchone()[0]
+    return max_token + 1
 
 
 init_db()
@@ -168,11 +207,11 @@ def whatsapp_number(number):
     return None
 
 
-# Status-Aware WhatsApp Message
+# Status-Aware WhatsApp Message (Uses Daily Token Number)
 def create_message(r):
     parent = r["parent_name"] or "Respected Parents"
     child = r["child_name"]
-    appt_id = r["id"]
+    token_no = r["token_no"]
     appt_date = r["appointment_date"]
     appt_time = r["appointment_time"]
     status = r["status"]
@@ -190,7 +229,7 @@ def create_message(r):
         f"Assalam-o-Alaikum {parent}!\n\n"
         f"*{HOSPITAL_NAME}* — Appointment Update\n\n"
         f"• *Child Name:* {child}\n"
-        f"• *Appointment ID:* #{appt_id}\n"
+        f"• *Token / Appointment No:* #{token_no}\n"
         f"• *Date:* {appt_date}\n"
         f"• *Time:* {appt_time}\n"
         f"• *Status:* {status}\n\n"
@@ -234,7 +273,7 @@ if menu == "Dashboard":
         ).fetchone()[0]
 
         rows = conn.execute("""
-            SELECT id, child_name, age, parent_name, phone,
+            SELECT id, token_no, child_name, age, parent_name, phone,
                    appointment_time, status
             FROM appointments
             WHERE appointment_date = ?
@@ -250,10 +289,13 @@ if menu == "Dashboard":
     st.subheader("📅 Today's Appointments")
 
     if rows:
-        sorted_rows = sorted(rows, key=lambda r: slot_sort_key(r["appointment_time"]))
+        sorted_rows = sorted(
+            rows,
+            key=lambda r: (slot_sort_key(r["appointment_time"]), r["token_no"] or 0)
+        )
         st.dataframe(
             [{
-                "ID": f"#{r['id']}",
+                "Token #": f"#{r['token_no']}",
                 "Time": r["appointment_time"],
                 "Child Name": r["child_name"],
                 "Age": r["age"] or "-",
@@ -282,7 +324,7 @@ elif menu == "New Appointment":
             min_value=date.today()
         )
 
-    # Fetch booking counts per time slot for the selected date
+    # Fetch booking counts per time slot & next daily token number for selected date
     with get_connection() as conn:
         booked_rows = conn.execute("""
             SELECT appointment_time, COUNT(*) as cnt
@@ -290,6 +332,7 @@ elif menu == "New Appointment":
             WHERE appointment_date = ? AND status != 'Cancelled'
             GROUP BY appointment_time
         """, (str(appointment_date),)).fetchall()
+        upcoming_token = get_next_token_for_date(conn, str(appointment_date))
 
     booked_counts = {row["appointment_time"]: row["cnt"] for row in booked_rows}
     all_slots = generate_time_slots(interval_minutes=15)
@@ -306,7 +349,8 @@ elif menu == "New Appointment":
         total_day_bookings = sum(booked_counts.values())
         st.info(
             f"Selected Date: **{appointment_date.strftime('%d %b %Y')}** • "
-            f"Active Bookings: **{total_day_bookings}** (Booked slots remain selectable)"
+            f"Next Token for This Date: **#{upcoming_token}** • "
+            f"Active Bookings: **{total_day_bookings}**"
         )
 
     default_index = all_slots.index("12:00 PM") if "12:00 PM" in all_slots else 0
@@ -339,12 +383,14 @@ elif menu == "New Appointment":
             st.error("Please enter a valid Pakistani mobile number (e.g., 03001234567).")
         else:
             with get_connection() as conn:
+                next_token = get_next_token_for_date(conn, str(appointment_date))
                 cur = conn.execute("""
                     INSERT INTO appointments
-                    (child_name, age, parent_name, phone,
+                    (token_no, child_name, age, parent_name, phone,
                      appointment_date, appointment_time, status)
-                    VALUES (?, ?, ?, ?, ?, ?, 'Pending')
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending')
                 """, (
+                    next_token,
                     child.strip(),
                     age.strip(),
                     parent.strip(),
@@ -356,7 +402,9 @@ elif menu == "New Appointment":
                 conn.commit()
 
             st.session_state["last_appointment"] = appointment_id
-            st.success(f"Appointment saved successfully! Booking ID: #{appointment_id}")
+            st.success(
+                f"Appointment saved! Date: {appointment_date} • Token No: #{next_token}"
+            )
             st.rerun()
 
     # WhatsApp Confirmation Panel After Saving
@@ -375,7 +423,7 @@ elif menu == "New Appointment":
 
             c_det, c_msg = st.columns([1, 1.3])
             with c_det:
-                st.write(f"**Appointment ID:** #{r['id']}")
+                st.write(f"**Token No:** #{r['token_no']}")
                 st.write(f"**Child Name:** {r['child_name']}")
                 st.write(f"**Date & Time:** {r['appointment_date']} at {r['appointment_time']}")
                 st.write(f"**Phone:** {r['phone']}")
@@ -426,7 +474,6 @@ elif menu == "Appointment Records":
 
     picked_date = None
     if date_mode == "Pick Any Date (Past / Future)":
-        # No min_value so past records can be viewed freely
         picked_date = st.date_input(
             "Select Date to View Past or Upcoming Records",
             value=date.today() - timedelta(days=1)
@@ -452,7 +499,7 @@ elif menu == "Appointment Records":
         query += " AND appointment_date = ?"
         params.append(str(picked_date))
 
-    query += " ORDER BY appointment_date DESC, id DESC"
+    query += " ORDER BY appointment_date DESC, token_no ASC"
 
     with get_connection() as conn:
         rows = conn.execute(query, params).fetchall()
@@ -461,10 +508,10 @@ elif menu == "Appointment Records":
         # CSV Download Button
         csv_buffer = io.StringIO()
         writer = csv.writer(csv_buffer)
-        writer.writerow(["ID", "Child Name", "Age", "Parent Name", "Phone", "Date", "Time", "Status"])
+        writer.writerow(["Token No", "Child Name", "Age", "Parent Name", "Phone", "Date", "Time", "Status"])
         for r in rows:
             writer.writerow([
-                r["id"], r["child_name"], r["age"], r["parent_name"],
+                r["token_no"], r["child_name"], r["age"], r["parent_name"],
                 r["phone"], r["appointment_date"], r["appointment_time"], r["status"]
             ])
 
@@ -488,7 +535,7 @@ elif menu == "Appointment Records":
         for d_key in sorted_dates:
             day_records = sorted(
                 grouped_by_date[d_key],
-                key=lambda item: slot_sort_key(item["appointment_time"])
+                key=lambda item: (slot_sort_key(item["appointment_time"]), item["token_no"] or 0)
             )
 
             st.markdown(
@@ -499,6 +546,7 @@ elif menu == "Appointment Records":
 
             for r in day_records:
                 appointment_id = r["id"]
+                token_no = r["token_no"]
                 status_badge = {
                     "Pending": "🟡 Pending",
                     "Confirmed": "🟢 Confirmed",
@@ -507,11 +555,12 @@ elif menu == "Appointment Records":
                 }.get(r["status"], r["status"])
 
                 with st.expander(
-                    f"{r['appointment_time']} • #{appointment_id} | {r['child_name']} — {status_badge}"
+                    f"Token #{token_no} • {r['appointment_time']} | {r['child_name']} — {status_badge}"
                 ):
                     col_a, col_b, col_c = st.columns([1.2, 1.2, 1])
 
                     with col_a:
+                        st.write("**Token Number:**", f"#{token_no}")
                         st.write("**Child Name:**", r["child_name"])
                         st.write("**Age:**", r["age"] or "-")
                         st.write("**Parent Name:**", r["parent_name"] or "-")
@@ -547,11 +596,17 @@ elif menu == "Appointment Records":
 
                         if st.button("💾 Save Changes", key=f"update_{appointment_id}", use_container_width=True):
                             with get_connection() as conn:
+                                # If rescheduled to a different date, assign next token for the new date
+                                if str(new_date) != r["appointment_date"]:
+                                    updated_token = get_next_token_for_date(conn, str(new_date))
+                                else:
+                                    updated_token = token_no
+
                                 conn.execute("""
                                     UPDATE appointments
-                                    SET status = ?, appointment_date = ?, appointment_time = ?
+                                    SET status = ?, appointment_date = ?, appointment_time = ?, token_no = ?
                                     WHERE id = ?
-                                """, (new_status, str(new_date), new_time, appointment_id))
+                                """, (new_status, str(new_date), new_time, updated_token, appointment_id))
                                 conn.commit()
                             st.success("Appointment updated.")
                             st.rerun()
@@ -577,7 +632,7 @@ elif menu == "Appointment Records":
                             with get_connection() as conn:
                                 conn.execute("DELETE FROM appointments WHERE id = ?", (appointment_id,))
                                 conn.commit()
-                            st.warning(f"Appointment #{appointment_id} deleted.")
+                            st.warning(f"Token #{token_no} deleted.")
                             st.rerun()
 
     else:
